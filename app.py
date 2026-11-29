@@ -28,8 +28,8 @@ embed_context_window, embed_model = (
     "text-embedding-ada-002",
 )  # https://platform.openai.com/docs/guides/embeddings/second-generation-models
 nltk.download(
-    "punkt"
-)  # Download the nltk punkt tokenizer for splitting text into sentences
+    "punkt_tab"
+)  # Download the nltk punkt_tab tokenizer for splitting text into sentences
 tokenizer = tiktoken.get_encoding(
     "cl100k_base"
 )  # Load the cl100k_base tokenizer which is designed to work with the ada-002 model (engine)
@@ -71,6 +71,7 @@ def split_into_many(text):  # Split text into chunks of a maximum number of toke
                 chunk.append(sentence)
                 chunks.append(" ".join(chunk))
                 chunk = []
+                continue
         else:  # If this is not the first sentence in the chunk
             if (
                 tokens_so_far + num_tokens > split_chunk_tokens
@@ -84,14 +85,15 @@ def split_into_many(text):  # Split text into chunks of a maximum number of toke
         tokens_so_far += num_tokens + 1
 
     # In case the file is smaller than the max number of tokens, add the last chunk
-    if not chunks:
+    if chunk:
         chunks.append(" ".join(chunk))
     return chunks
 
 
 def embed(prompt):  # Embed the prompt
     embeds = []
-    if isinstance(prompt, str):
+    is_str = isinstance(prompt, str)
+    if is_str:
         if (
             get_num_tokens(prompt) > embed_context_window
         ):  # If token_length of prompt > context_window
@@ -109,14 +111,13 @@ def embed(prompt):  # Embed the prompt
         for i in range(
             0, math.ceil(len(prompt) / max_num_chunks)
         ):  # For each batch of chunks
-            embeds.extend(
-                client.embeddings.create(
-                    input=prompt[i * max_num_chunks : (i + 1) * max_num_chunks],
-                    model=embed_model,
-                )
-                .data[0]
-                .embedding
-            )  # Embed the batch of chunks
+            response = client.embeddings.create(
+                input=prompt[i * max_num_chunks : (i + 1) * max_num_chunks],
+                model=embed_model,
+            )
+            embeds.extend(item.embedding for item in response.data)
+        if is_str:
+            embeds = np.mean(embeds, axis=0).tolist()
     return embeds  # Return the list of embeddings
 
 
@@ -203,9 +204,7 @@ def embed_url(url):  # Create embeddings for a url
                 url_chunks = split_into_many(
                     extracted_text
                 )  # Split the text into chunks
-                url_vectors = [
-                    x["embedding"] for x in embed(url_chunks[-1])
-                ]  # Embed the chunks
+                url_vectors = embed(url_chunks)  # Embed the chunks
         else:  # If url is not valid or public
             raise Exception
     except Exception:  # If the url cannot be extracted, return empty values
@@ -223,28 +222,30 @@ def get_most_relevant(
     sources_indices = []  # List of indices of the most relevant sources
     sources_cosine_sims = []  # List of cosine similarities of the most relevant sources
 
-    cosine_sims = np.array(
-        (sources_embeddings @ prompt_embedding)
-        / (
-            np.linalg.norm(sources_embeddings, axis=1)
-            * np.linalg.norm(prompt_embedding)
-        )
-    )  # Calculate the cosine similarity between the prompt and each chunk's vector
-    # Get the indices of the most relevant chunks: https://stackoverflow.com/questions/6910641/how-do-i-get-indices-of-n-maximum-values-in-a-numpy-array
-    num_chunks = min(
-        num_citations, len(cosine_sims)
-    )  # In case there are less chunks than num_citations
-    indices = np.argpartition(cosine_sims, -num_chunks)[
-        -num_chunks:
-    ]  # Get the indices of the most relevant chunks
-    indices = indices[np.argsort(cosine_sims[indices])]  # Sort the indices
-    cosine_sims = cosine_sims[
-        indices
-    ]  # Get the cosine similarities of the most relevant chunks
-    sources_indices.append(indices)  # Add the indices to sources_indices
-    sources_cosine_sims.append(
-        cosine_sims
-    )  # Add the cosine similarities to sources_cosine_sims
+    for source_embeddings in sources_embeddings:
+        source_vectors = np.array(source_embeddings)
+        cosine_sims = np.array(
+            (source_vectors @ prompt_embedding)
+            / (
+                np.linalg.norm(source_vectors, axis=1)
+                * np.linalg.norm(prompt_embedding)
+            )
+        )  # Calculate the cosine similarity between the prompt and each chunk's vector
+        # Get the indices of the most relevant chunks: https://stackoverflow.com/questions/6910641/how-do-i-get-indices-of-n-maximum-values-in-a-numpy-array
+        num_chunks = min(
+            num_citations, len(cosine_sims)
+        )  # In case there are less chunks than num_citations
+        indices = np.argpartition(cosine_sims, -num_chunks)[
+            -num_chunks:
+        ]  # Get the indices of the most relevant chunks
+        indices = indices[np.argsort(cosine_sims[indices])]  # Sort the indices
+        cosine_sims = cosine_sims[
+            indices
+        ]  # Get the cosine similarities of the most relevant chunks
+        sources_indices.append(indices)  # Add the indices to sources_indices
+        sources_cosine_sims.append(
+            cosine_sims
+        )  # Add the cosine similarities to sources_cosine_sims
 
     # Use sources_indices and sources_cosine_sims to get the most relevant sources/chunks
     indexes = []
@@ -395,7 +396,7 @@ def ask():  # Ask a question
             ]  # Truncate the question, from https://help.openai.com/en/articles/4936856-what-are-tokens-and-how-to-count-them 4 chars ~= 1 token, but it isn't certain that this is the case, so we will just truncate the question to max_tokens_left characters to be safe
         else:  # If there are more than 2 messages
             messages.pop(1)  # Remove the oldest question
-            messages.pop(2)  # Remove the oldest answer
+            messages.pop(1)  # Remove the oldest answer
     answer = (
         client.chat.completions.create(model=llm_model, messages=messages)
         .choices[0]
